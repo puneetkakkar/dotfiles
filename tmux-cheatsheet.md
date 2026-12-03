@@ -483,12 +483,38 @@ Both are loaded via TPM (`~/.tmux/plugins/tpm`).
 
 | Survives | Doesn't survive |
 |---|---|
-| Sessions, windows, pane layouts | Long-running processes (vim, dev servers, **claude itself**) |
+| Sessions, windows, pane layouts | The running processes themselves (their memory, open sockets) |
 | Pane working directories | TTY state of those processes |
 | Window names (including claude-agent labels) | Unsaved changes in editors |
 | Pane scrollback (because `@resurrect-capture-pane-contents 'on'`) | In-flight network connections, ssh sessions |
+| **Claude conversations**: each Claude pane runs `claude --resume <its session id>` | A Claude session's background work (shell tasks, subagents, servers it started) |
+| Other programs' commands, typed back onto the prompt (not run) | |
 
-After a restore you'll see your old prompts and scrollback in each pane — but you're at a fresh shell. You'll need to rerun `claude`, `npm run dev`, etc.
+### Programs come back too — `tmux-pane-restore`
+
+Resurrect alone brings back layouts and directories, plus only the programs on its list (vim, less, top, …). Its two hooks run `~/.local/bin/tmux-pane-restore`:
+
+- **On every save** (continuum's 15-minute save and `prefix C-s`), it records each Claude pane's session id, read from Claude's own record of the running process (`~/.claude/sessions/<pid>.json`), next to resurrect's save as `claude_sessions_last` (mode 0600).
+- **On restore**, pane by pane:
+
+| Pane was running | After restore |
+|---|---|
+| Claude, with a session record | `claude --resume <session-id>` runs, plus any of `--model`, `--permission-mode`, `--add-dir`, `--agent` and the safe boolean flags it started with. The original prompt is never replayed. Your shell's `claude` function still adds `--setting-sources`. |
+| Claude, no record | `claude --resume` is typed (the picker), not run |
+| Something resurrect relaunched (vim, less, …) | Left alone |
+| Any other program (`pnpm dev`, `tail -f`, …) | Its saved command is typed onto the prompt, **not run**: press Enter to restart it |
+| A command that looks like it holds a credential (`user:pass@` URL, `--token`, `*_SECRET=`, `Bearer …`) | Never stored or typed; a `# was running <program>; not restored …` note instead |
+| An idle shell | Nothing |
+
+Check it before a reboot:
+
+```bash
+prefix C-s                                   # save now (runs the snapshot hook)
+tmux-pane-restore plan --after-reboot        # what each pane will do after the restart
+tmux-pane-restore plan                       # what a restore would do right now
+```
+
+Turn either half off with `tmux set -g @pane-restore-claude off` or `tmux set -g @pane-restore-pretype off`. Every action is logged to `~/.local/state/tmux-pane-restore/log`. Tests: `tests/test-tmux-pane-restore.sh` (an isolated `tmux -L` server; never touches your sessions).
 
 ### What forces auto-restore on boot
 
