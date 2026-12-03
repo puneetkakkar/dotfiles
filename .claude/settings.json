@@ -53,5 +53,6 @@
   "tui": "fullscreen",
   "theme": "auto",
   "verbose": false,
-  "agentPushNotifEnabled": true
+  "agentPushNotifEnabled": true,
+  "skipWorkflowUsageWarning": true
 }
