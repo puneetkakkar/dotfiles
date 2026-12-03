@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Bring each tmux pane's program back after a restart, beyond what
+tmux-resurrect does on its own.
+
+tmux-resurrect restores layouts, directories and scrollback, and relaunches
+only the programs on its list (vim, less, top, ...). This fills the gaps:
+
+  * Claude Code panes resume their exact conversation:
+    `claude --resume <session-id>`. The id comes from Claude's own record of
+    each running process (~/.claude/sessions/<pid>.json), so a directory with
+    several conversations still resumes the right one. The original prompt is
+    never replayed; only safe startup flags carry over.
+  * Any other program resurrect didn't bring back has its saved command
+    typed onto the pane's command line, NOT run: one Enter restarts it, and
+    nothing with side effects (a deploy, a migration) runs by itself.
+  * A command that looks like it holds a credential (a URL with a password,
+    --token, FOO_SECRET=, a Bearer header) is never recorded or typed; the pane
+    gets a comment naming the program instead.
+  * Panes resurrect already restored, and idle shells, are left alone.
+
+Wired as resurrect hooks in ~/.tmux.conf:
+    set -g @resurrect-hook-post-save-all    'tmux-pane-restore save'
+    set -g @resurrect-hook-post-restore-all 'tmux-pane-restore restore'
+
+Usage:
+    tmux-pane-restore save                 snapshot the Claude panes (the hook)
+    tmux-pane-restore restore [--dry-run]  act on the restored panes (the hook)
+    tmux-pane-restore plan [--after-reboot]
+                                           = restore --dry-run; --after-reboot
+                                           treats every pane as the plain shell
+                                           it will be after a restart, so you
+                                           can check the mapping beforehand
+
+tmux options (all optional):
+    @pane-restore-pretype  'on' | 'off'   type non-Claude commands (default on)
+    @pane-restore-claude   'on' | 'off'   resume Claude panes (default on)
+
+Environment (tests):
+    TMUX_PANE_RESTORE_SESSIONS_DIR   default ~/.claude/sessions
+    TMUX_PANE_RESTORE_DIR            default: tmux-resurrect's save dir
+    TMUX_PANE_RESTORE_CLAUDE         the command typed to resume (default claude)
+    TMUX_PANE_RESTORE_TMUX           the tmux command, e.g. "tmux -L test"
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+SHELLS = {"zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "-zsh", "-bash"}
+SNAPSHOT_PREFIX = "claude_sessions_"
+SNAPSHOT_LAST = "claude_sessions_last"
+KEEP_SNAPSHOTS = 30
+
+# Startup flags worth keeping on resume. A value flag takes the next token.
+# Everything else on the original command line (the prompt, --setting-sources,
+# which the shell's `claude` function adds itself) is dropped.
+CLAUDE_VALUE_FLAGS = {"--model", "--permission-mode", "--add-dir", "--agent"}
+CLAUDE_BOOL_FLAGS = {"--dangerously-skip-permissions", "--verbose", "--ide", "--chrome"}
+
+SECRET = re.compile(
+    r"://[^/\s:@]+:[^@\s]+@"  # scheme://user:password@host
+    r"|--?(?:password|passwd|pass|token|secret|api[-_]?key|access[-_]?key)\b"
+    r"|\b[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Za-z0-9_]*="
+    r"|\bBearer\s+\S+"
+    r"|\bAuthorization:",
+    re.IGNORECASE,
+)
+
+
+def tmux_cmd() -> list[str]:
+    return shlex.split(os.environ.get("TMUX_PANE_RESTORE_TMUX", "tmux"))
+
+
+def tmux(*args: str, check: bool = True) -> str:
+    out = subprocess.run(
+        [*tmux_cmd(), *args], capture_output=True, text=True, check=False
+    )
+    if check and out.returncode != 0:
+        raise RuntimeError(f"tmux {' '.join(args)}: {out.stderr.strip()}")
+    return out.stdout
+
+
+def tmux_option(name: str, default: str) -> str:
+    value = tmux("show-options", "-gqv", name, check=False).strip()
+    return value or default
+
+
+def state_dir() -> Path:
+    env = os.environ.get("TMUX_PANE_RESTORE_DIR")
+    if env:
+        return Path(env).expanduser()
+    configured = tmux_option("@resurrect-dir", "")
+    if configured:
+        return Path(configured).expanduser()
+    xdg = Path(os.environ.get("XDG_DATA_HOME", "~/.local/share")).expanduser()
+    legacy = Path("~/.tmux/resurrect").expanduser()
+    modern = xdg / "tmux" / "resurrect"
+    return legacy if legacy.is_dir() and not modern.is_dir() else modern
+
+
+def sessions_dir() -> Path:
+    return Path(
+        os.environ.get("TMUX_PANE_RESTORE_SESSIONS_DIR", "~/.claude/sessions")
+    ).expanduser()
+
+
+def log(message: str) -> None:
+    path = Path(
+        os.environ.get("XDG_STATE_HOME", "~/.local/state")
+    ).expanduser() / "tmux-pane-restore" / "log"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- processes
+
+
+@dataclass
+class Proc:
+    pid: int
+    ppid: int
+    comm: str
+    args: str
+
+
+def processes() -> dict[int, Proc]:
+    out = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,comm=,args="],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    procs: dict[int, Proc] = {}
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 3:
+            continue
+        pid, ppid = int(parts[0]), int(parts[1])
+        args = parts[3] if len(parts) > 3 else ""
+        # macOS truncates `comm` to 16 characters, which cuts a full binary
+        # path short, so name the process by its argv[0] first.
+        argv0 = args.split()[0] if args.split() else parts[2]
+        procs[pid] = Proc(pid, ppid, os.path.basename(argv0), args)
+    return procs
+
+
+def descendants(root: int, procs: dict[int, Proc]) -> list[Proc]:
+    children: dict[int, list[int]] = {}
+    for p in procs.values():
+        children.setdefault(p.ppid, []).append(p.pid)
+    found, queue = [], [root]
+    while queue:
+        pid = queue.pop(0)
+        for child in children.get(pid, []):
+            found.append(procs[child])
+            queue.append(child)
+    return found
+
+
+def carried_flags(args: str) -> list[str]:
+    tokens = args.split()[1:]
+    flags: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        name, eq, value = tok.partition("=")
+        if name in CLAUDE_VALUE_FLAGS:
+            if eq:
+                flags += [name, value]
+            elif i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                flags += [name, tokens[i + 1]]
+                i += 1
+        elif tok in CLAUDE_BOOL_FLAGS:
+            flags.append(tok)
+        i += 1
+    return flags
+
+
+# ----------------------------------------------------------------- snapshot
+
+
+@dataclass
+class ClaudePane:
+    target: str  # session:window.pane, as tmux-resurrect names it
+    cwd: str
+    session_id: str
+    name: str
+    flags: list[str]
+
+
+def find_claude_panes() -> list[ClaudePane]:
+    procs = processes()
+    sdir = sessions_dir()
+    panes = tmux(
+        "list-panes", "-a", "-F",
+        "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_pid}\t#{pane_current_path}",
+    )
+    found: list[ClaudePane] = []
+    for line in panes.splitlines():
+        session, window, pane, pane_pid, path = line.split("\t")
+        # The newest Claude in the pane is the one in the foreground.
+        for proc in sorted(
+            (p for p in descendants(int(pane_pid), procs) if p.comm == "claude"),
+            key=lambda p: p.pid, reverse=True,
+        ):
+            record = sdir / f"{proc.pid}.json"
+            try:
+                data = json.loads(record.read_text())
+            except (OSError, ValueError):
+                continue
+            if not data.get("sessionId"):
+                continue
+            found.append(ClaudePane(
+                target=f"{session}:{window}.{pane}",
+                cwd=data.get("cwd") or path,
+                session_id=data["sessionId"],
+                name=data.get("name") or "",
+                flags=carried_flags(proc.args),
+            ))
+            break
+    return found
+
+
+def write_atomic(path: Path, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def cmd_save() -> int:
+    sdir = state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    panes = find_claude_panes()
+    rows = ["\t".join([p.target, p.cwd, p.session_id, p.name, json.dumps(p.flags)]) for p in panes]
+    text = "".join(f"{r}\n" for r in rows)
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    write_atomic(sdir / f"{SNAPSHOT_PREFIX}{stamp}.tsv", text)
+    write_atomic(sdir / SNAPSHOT_LAST, text)
+    old = sorted(sdir.glob(f"{SNAPSHOT_PREFIX}2*.tsv"))
+    for stale in old[:-KEEP_SNAPSHOTS]:
+        stale.unlink(missing_ok=True)
+    log(f"save: {len(panes)} claude pane(s)")
+    return 0
+
+
+def read_snapshot(sdir: Path) -> dict[str, ClaudePane]:
+    path = sdir / SNAPSHOT_LAST
+    panes: dict[str, ClaudePane] = {}
+    if not path.exists():
+        return panes
+    for line in path.read_text().splitlines():
+        parts = line.split("\t")
+        if len(parts) != 5:
+            continue
+        target, cwd, sid, name, flags = parts
+        try:
+            parsed = json.loads(flags)
+        except ValueError:
+            parsed = []
+        panes[target] = ClaudePane(target, cwd, sid, name, parsed)
+    return panes
+
+
+# ------------------------------------------------------------------ restore
+
+
+@dataclass
+class SavedPane:
+    target: str
+    command: str       # resurrect's pane_current_command
+    full_command: str  # resurrect's full_command
+
+
+def read_resurrect_save(sdir: Path) -> list[SavedPane]:
+    last = sdir / "last"
+    if not last.exists():
+        return []
+    panes: list[SavedPane] = []
+    for line in last.read_text().splitlines():
+        f = line.split("\t")
+        if not f or f[0] != "pane" or len(f) < 11:
+            continue
+        panes.append(SavedPane(
+            target=f"{f[1]}:{f[2]}.{f[5]}",
+            command=f[9],
+            full_command=f[10].removeprefix(":"),
+        ))
+    return panes
+
+
+@dataclass
+class Action:
+    target: str
+    kind: str   # resume | pretype | note | skip
+    text: str
+    why: str
+
+
+def plan(sdir: Path, after_reboot: bool = False) -> list[Action]:
+    claude_on = tmux_option("@pane-restore-claude", "on") == "on"
+    pretype_on = tmux_option("@pane-restore-pretype", "on") == "on"
+    snapshot = read_snapshot(sdir)
+    live = {}
+    for line in tmux("list-panes", "-a", "-F",
+                     "#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}").splitlines():
+        target, cmd = line.split("\t")
+        live[target] = "zsh" if after_reboot else cmd
+    claude_bin = os.environ.get("TMUX_PANE_RESTORE_CLAUDE", "claude")
+
+    actions: list[Action] = []
+    for saved in read_resurrect_save(sdir):
+        target = saved.target
+        if target not in live:
+            actions.append(Action(target, "skip", "", "pane not restored"))
+            continue
+        busy = live[target] not in SHELLS
+        if target in snapshot:
+            pane = snapshot[target]
+            if not claude_on:
+                actions.append(Action(target, "skip", "", "claude resume is off"))
+            elif busy:
+                actions.append(Action(target, "skip", "", f"already running {live[target]}"))
+            else:
+                words = [*shlex.split(claude_bin), "--resume", pane.session_id, *pane.flags]
+                cmd = " ".join(shlex.quote(t) for t in words)
+                actions.append(Action(target, "resume", cmd, pane.name or pane.session_id))
+            continue
+        if saved.command in SHELLS or not saved.command:
+            continue
+        if busy:
+            actions.append(Action(target, "skip", "", f"resurrect restored {live[target]}"))
+            continue
+        if saved.command == "claude":
+            # A Claude pane with no snapshot record: open the picker, don't guess.
+            actions.append(Action(target, "pretype", f"{claude_bin} --resume",
+                                  "no session record; pick the conversation"))
+            continue
+        if not pretype_on:
+            actions.append(Action(target, "skip", "", "pretype is off"))
+            continue
+        full = saved.full_command.strip() or saved.command
+        if SECRET.search(full):
+            actions.append(Action(target, "note",
+                                  f"# was running {saved.command}; not restored: its command may hold a credential",
+                                  "credential-looking command"))
+        elif "\n" in full or "\\012" in full or len(full) > 2000:
+            actions.append(Action(target, "note",
+                                  f"# was running {saved.command}; its command was too long to retype",
+                                  "multi-line or very long command"))
+        else:
+            actions.append(Action(target, "pretype", full, f"was running {saved.command}"))
+    return actions
+
+
+def cmd_restore(dry_run: bool, after_reboot: bool = False) -> int:
+    sdir = state_dir()
+    actions = plan(sdir, after_reboot)
+    for a in actions:
+        if dry_run:
+            print(f"{a.target:<28} {a.kind:<8} {a.why}")
+            if a.text:
+                print(f"{'':<28} {'':<8} → {a.text}")
+            continue
+        if a.kind in ("resume", "pretype", "note"):
+            tmux("send-keys", "-t", a.target, "-l", "--", a.text, check=False)
+            if a.kind == "resume":
+                tmux("send-keys", "-t", a.target, "Enter", check=False)
+        log(f"restore: {a.target} {a.kind} ({a.why})")
+    if dry_run and not actions:
+        print("nothing to restore beyond what tmux-resurrect does")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    try:
+        if argv[0] == "save":
+            return cmd_save()
+        if argv[0] == "restore":
+            return cmd_restore(dry_run="--dry-run" in argv[1:])
+        if argv[0] == "plan":
+            return cmd_restore(dry_run=True, after_reboot="--after-reboot" in argv[1:])
+    except Exception as exc:  # a hook must never break tmux-resurrect
+        log(f"error: {argv[0]}: {exc}")
+        print(f"tmux-pane-restore: {exc}", file=sys.stderr)
+        return 0 if argv[0] in ("save", "restore") else 1
+    print(f"tmux-pane-restore: unknown command {argv[0]!r}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

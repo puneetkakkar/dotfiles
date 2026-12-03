@@ -141,6 +141,7 @@ link_dotfile ".local/bin/claude-agent-pick"
 link_dotfile ".local/bin/claude-agent-rename"
 link_dotfile ".local/bin/claude-worktree-status"
 link_dotfile ".local/bin/tmux-thumbs-pick"
+link_dotfile ".local/bin/tmux-pane-restore"
 link_dotfile ".local/bin/install-git-hooks-here"
 
 # Git: caveman-commit enforcement
